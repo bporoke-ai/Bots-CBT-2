@@ -146,10 +146,13 @@ async def show_screen(update, text, **kwargs):
 
 async def show_long_screen(update, title, body, markup):
     # Keep the current menu editable; preserve long diagnostics in separate pages.
-    chunks = [body[i:i + 3000] for i in range(0, len(body), 3000)] or [""]
-    await show_screen(update, title + "\n\n" + chunks[0], reply_markup=markup)
-    for index, chunk in enumerate(chunks[1:], 2):
-        await update.effective_message.reply_text(f"{title} ({index}/{len(chunks)})\n\n" + chunk)
+    size = 3000
+    pages = max(1, (len(body) + size - 1) // size)
+    await show_screen(update, title + "\n\n" + body[:size], reply_markup=markup)
+    for index, start in enumerate(range(size, len(body), size), 2):
+        await update.effective_message.reply_text(
+            f"{title} ({index}/{pages})\n\n" + body[start:start + size]
+        )
 
 
 def load_settings():
