@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 from ipaddress import IPv4Address, AddressValueError
+from itertools import chain, islice
 from subprocess import TimeoutExpired
 from urllib.parse import urlsplit
 
@@ -82,34 +83,47 @@ def resource_summary(data):
 
 
 def memory_summary(data):
-    pids = [os.getpid()] + [entry["process"].pid for entry in data.get("bots", {}).values()
-                            if entry["process"].poll() is None]
-    readings = [process_rss_kib(pid) for pid in pids]
-    available = [value for value in readings if value is not None]
-    if not available:
+    active_pids = (entry["process"].pid for entry in data.get("bots", {}).values()
+                   if entry["process"].poll() is None)
+    total = measured = total_kib = 0
+    for pid in chain((os.getpid(),), active_pids):
+        total += 1
+        value = process_rss_kib(pid)
+        if value is not None:
+            measured += 1
+            total_kib += value
+    if not measured:
         return ""
-    return (f"\nRAM процессов (RSS): {sum(available) / 1024:.1f} МиБ"
-            f" ({len(available)}/{len(pids)} измерено; общая память может учитываться повторно)")
+    return (f"\nRAM процессов (RSS): {total_kib / 1024:.1f} МиБ"
+            f" ({measured}/{total} измерено; общая память может учитываться повторно)")
 
 
 def batch_summary(data):
     entries = data.get("bots", {})
     total = data.get("batch_total", len(entries))
     attempted = data.get("batch_attempted", len(entries))
-    active = [entry for entry in entries.values() if entry["process"].poll() is None]
-    snapshots = [read_state_info(entry) for entry in active]
-    states = [item.get("state", "connecting") for item in snapshots]
-    connected = sum(state in ("idle", "registering", "logging_in", "authenticated", "submitted") for state in states)
-    in_world = sum(world_evidence(item) for item in snapshots)
+    active = connected = in_world = authenticated = submitted_waiting = connecting = 0
+    for entry in entries.values():
+        if entry["process"].poll() is not None:
+            continue
+        active += 1
+        snapshot = read_state_info(entry)
+        state = snapshot.get("state", "connecting")
+        world_seen = world_evidence(snapshot)
+        connected += state in ("idle", "registering", "logging_in", "authenticated", "submitted")
+        in_world += world_seen
+        authenticated += state == "authenticated"
+        submitted_waiting += state == "submitted" and not world_seen
+        connecting += state == "connecting"
     return (
-        f"Запущено процессов: {len(active)}/{total}\n"
+        f"Запущено процессов: {active}/{total}\n"
         f"Соединение установлено: {connected}\n"
         f"🟢 В игре (получены игровые данные): {in_world}\n"
-        f"Вход подтверждён протоколом: {states.count('authenticated')}\n"
-        f"Регистрация отправлена, ждём игровые данные: {sum(item.get('state') == 'submitted' and not world_evidence(item) for item in snapshots)}\n"
-        f"Ожидают соединения: {states.count('connecting')}\n"
+        f"Вход подтверждён протоколом: {authenticated}\n"
+        f"Регистрация отправлена, ждём игровые данные: {submitted_waiting}\n"
+        f"Ожидают соединения: {connecting}\n"
         f"В очереди: {max(0, total - attempted)}\n"
-        f"Не работают: {max(0, attempted - len(active))}"
+        f"Не работают: {max(0, attempted - active)}"
     )
 
 
@@ -1265,11 +1279,10 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE, pag
     if not entries and not shared.get("batch_total"):
         await show_screen(update, "RakBot не запущен. /start — подключение.", reply_markup=menu())
         return
-    items = list(entries.items())
-    last_page = max(0, (len(items) - 1) // 20)
+    last_page = max(0, (len(entries) - 1) // 20)
     page = min(max(0, page), last_page)
     rows = []
-    for number, entry in items[page * 20:(page + 1) * 20]:
+    for number, entry in islice(entries.items(), page * 20, (page + 1) * 20):
         snapshot = read_state_info(entry)
         icon = "🔴" if entry["process"].poll() is not None else "🟢" if world_evidence(snapshot) or snapshot.get("state") == "authenticated" else "🟡"
         rows.append([(f"{icon} #{number} — {entry['nick']}", f"b:{shared['batch']}:{number}:status")])
@@ -1447,7 +1460,8 @@ def format_status(number, entry):
 
 def read_state_info(entry):
     path = entry["status"].with_name("state.json")
-    if not path.is_file():
+    using_legacy_status = not path.is_file()
+    if using_legacy_status:
         path = entry["status"]
     try:
         info = path.stat()
@@ -1468,6 +1482,10 @@ def read_state_info(entry):
         state["in_world"] = world_evidence(details)
         # Legacy worker snapshots can change without rewriting state.json.
         return state
+    if using_legacy_status:
+        # The batch panel needs only the state and evidence of entering the world.
+        # The detailed views read status.json separately.
+        state = {"state": state.get("state", "connecting"), "in_world": world_evidence(state)}
     entry["state_cache"] = (stamp, state)
     return state
 
